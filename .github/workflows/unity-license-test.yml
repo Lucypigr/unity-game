@@ -1,21 +1,28 @@
-name: Unity license smoke test
+name: Unity license and WebGL smoke test
 on:
   push:
     branches: [test/unity-license]
+    paths: ['.github/workflows/unity-license-test.yml']
 permissions:
   contents: read
 jobs:
-  smoke:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
-      - name: Check secret configuration without printing values
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build minimal WebGL project
+        uses: game-ci/unity-builder@4423ee75828dff56037d1d1cfdac6b68e3a6ba00
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: |
-          for key in UNITY_LICENSE UNITY_EMAIL UNITY_PASSWORD; do
-            if [ -z "${!key}" ]; then echo "Missing $key"; exit 1; fi
-          done
-          echo 'All three secrets are configured'
+        with:
+          unityVersion: 6000.0.26f1
+          targetPlatform: WebGL
+          buildMethod: SmokeBuild.Build
+          allowDirtyBuild: true
+      - name: Verify output
+        run: test -f build/WebGL/index.html
