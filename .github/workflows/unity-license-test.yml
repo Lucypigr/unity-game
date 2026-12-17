@@ -6,54 +6,92 @@ on:
 permissions:
   contents: read
 jobs:
-  license-check:
+  direct-personal-license:
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 16
+    env:
+      UNITY_IMAGE: unityci/editor:ubuntu-6000.0.26f1-base-3@sha256:872a42ed45ce7a95037736199c478311abafbddbc2399694dcfba1fc1643d5a2
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Check secret presence and ULF XML format (no values logged)
+      - name: Pull the existing checksum-pinned Unity editor image
+        timeout-minutes: 8
+        run: docker pull "$UNITY_IMAGE"
+      - name: Use Unity Licensing Client directly (no ULF file)
+        timeout-minutes: 7
         env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: |
-          python3 - <<'PY'
-          import os, sys, xml.etree.ElementTree as ET
-          if not all(os.environ.get(k, '').strip() for k in ('UNITY_LICENSE', 'UNITY_EMAIL', 'UNITY_PASSWORD')):
-              sys.exit('One or more required secrets are empty.')
-          try:
-              ET.fromstring(os.environ['UNITY_LICENSE'].strip())
-          except (ET.ParseError, ValueError):
-              sys.exit('UNITY_LICENSE is not valid raw XML. No secret values printed.')
-          print('All three secrets are present; ULF XML syntax is valid.')
-          PY
-      - name: Install pinned GameCI CLI v0.1.82
         shell: bash
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/game-ci"
-          mkdir -p "$dir"
-          curl --fail --silent --show-error --location --retry 2 --output "$dir/game-ci-linux-x64.tar.gz" https://github.com/game-ci/cli/releases/download/v0.1.82/game-ci-linux-x64.tar.gz
-          echo '2a4e00bc16c64bb5342faa0fa6d4cfa59441decf7bd64ddf51ba4a8ad0ba9161  game-ci-linux-x64.tar.gz' > "$dir/checksum.txt"
-          (cd "$dir" && sha256sum -c checksum.txt)
-          tar -xzf "$dir/game-ci-linux-x64.tar.gz" -C "$dir"
-          test -x "$dir/game-ci"
-          echo "$dir" >> "$GITHUB_PATH"
-      - name: Activate Unity license only
-        id: activate
-        timeout-minutes: 14
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: game-ci activate .
-      - name: Return activated license
-        if: ${{ always() && steps.activate.outcome == 'success' }}
-        timeout-minutes: 5
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: game-ci return-license .
+          test -n "$UNITY_EMAIL" && test -n "$UNITY_PASSWORD"
+          docker run --rm -i --env UNITY_EMAIL --env UNITY_PASSWORD \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
+            --entrypoint /bin/bash "$UNITY_IMAGE" -s <<'BASH'
+          set -euo pipefail
+          umask 077
+          lc=/opt/unity/Editor/Data/Resources/Licensing/Client/Unity.Licensing.Client
+          editor=/opt/unity/Editor/Unity
+          if [ ! -x "$lc" ]; then
+            lc="$(find /opt/unity -type f -name Unity.Licensing.Client -print -quit)"
+          fi
+          test -x "$lc" && test -x "$editor"
+          temp="$(mktemp -d)"
+          timeout 20s "$lc" --help >"$temp/help" 2>&1 || true
+          for flag in --activate-all --include-personal --deactivate-all; do
+            if ! grep -q -- "$flag" "$temp/help"; then
+              echo "The bundled licensing client does not advertise $flag."
+              exit 2
+            fi
+          done
+          attempted=0
+          cleanup() {
+            result=$?
+            trap - EXIT
+            if [ "$attempted" -eq 1 ]; then
+              if timeout 60s "$lc" --deactivate-all >"$temp/return.log" 2>&1; then
+                echo "License return command completed."
+              else
+                echo "::warning::License return command did not complete; check Unity account seat status before retrying."
+                if [ "$result" -eq 0 ]; then result=4; fi
+              fi
+            fi
+            rm -rf "$temp"
+            exit "$result"
+          }
+          trap cleanup EXIT
+          echo "Requesting a Personal entitlement directly from Unity; no existing ULF supplied."
+          attempted=1
+          if ! timeout 100s "$lc" --activate-all --include-personal --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" >"$temp/activation.log" 2>&1; then
+            if grep -Eqi 'TimeStamp validation failed' "$temp/activation.log"; then
+              echo "::error::Direct client reported TimeStamp validation failed."
+            elif grep -Eqi 'authentication|invalid credentials|login failed|sign.in failed|unauthorized|HTTP 401' "$temp/activation.log"; then
+              echo "::error::Direct client reported an authentication error."
+            elif grep -Eqi '0 entitlement|no (valid )?(license|entitlement)|no matching' "$temp/activation.log"; then
+              echo "::error::Direct client could not obtain a license entitlement."
+            else
+              echo "::error::Direct licensing client failed or timed out."
+            fi
+            exit 1
+          fi
+          echo "Direct activation command succeeded; verifying with the actual Editor."
+          unset UNITY_EMAIL UNITY_PASSWORD
+          mkdir -p "$temp/project"
+          cp -a /source/Assets /source/Packages /source/ProjectSettings "$temp/project/"
+          if ! timeout 180s "$editor" -batchmode -nographics -quit -projectPath "$temp/project" -logFile "$temp/editor.log" >"$temp/editor-stdout.log" 2>&1; then
+            if grep -Eqi 'no valid Unity Editor license|license activation.*failed|failed to resolve entitlements|not licensed' "$temp/editor.log" "$temp/editor-stdout.log" 2>/dev/null; then
+              echo "::error::Editor rejected the license."
+            else
+              echo "::error::Editor startup or import failed or timed out."
+            fi
+            exit 3
+          fi
+          if grep -Eqi 'no valid Unity Editor license|license activation.*failed|failed to resolve entitlements|not licensed' "$temp/editor.log" "$temp/editor-stdout.log" 2>/dev/null; then
+            echo "::error::Editor log contains a licensing failure."
+            exit 3
+          fi
+          test -d "$temp/project/Library"
+          echo "Unity activated and successfully imported the isolated project."
+          BASH
