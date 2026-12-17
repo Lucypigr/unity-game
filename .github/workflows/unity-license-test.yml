@@ -6,23 +6,54 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  license-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Build minimal WebGL project
-        uses: game-ci/unity-builder@4423ee75828dff56037d1d1cfdac6b68e3a6ba00
+      - name: Check secret presence and ULF XML format (no values logged)
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        with:
-          unityVersion: 6000.0.26f1
-          targetPlatform: WebGL
-          buildMethod: SmokeBuild.Build
-          allowDirtyBuild: true
-      - name: Verify output
-        run: test -f build/WebGL/index.html
+        run: |
+          python3 - <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          if not all(os.environ.get(k, '').strip() for k in ('UNITY_LICENSE', 'UNITY_EMAIL', 'UNITY_PASSWORD')):
+              sys.exit('One or more required secrets are empty.')
+          try:
+              ET.fromstring(os.environ['UNITY_LICENSE'].strip())
+          except (ET.ParseError, ValueError):
+              sys.exit('UNITY_LICENSE is not valid raw XML. No secret values printed.')
+          print('All three secrets are present; ULF XML syntax is valid.')
+          PY
+      - name: Install pinned GameCI CLI v0.1.82
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/game-ci"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --location --retry 2 --output "$dir/game-ci-linux-x64.tar.gz" https://github.com/game-ci/cli/releases/download/v0.1.82/game-ci-linux-x64.tar.gz
+          echo '2a4e00bc16c64bb5342faa0fa6d4cfa59441decf7bd64ddf51ba4a8ad0ba9161  game-ci-linux-x64.tar.gz' > "$dir/checksum.txt"
+          (cd "$dir" && sha256sum -c checksum.txt)
+          tar -xzf "$dir/game-ci-linux-x64.tar.gz" -C "$dir"
+          test -x "$dir/game-ci"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Activate Unity license only
+        id: activate
+        timeout-minutes: 14
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: game-ci activate .
+      - name: Return activated license
+        if: ${{ always() && steps.activate.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: game-ci return-license .
