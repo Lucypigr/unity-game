@@ -1,0 +1,57 @@
+name: PixelLab quality samples
+on:
+  push:
+    paths:
+      - '.github/workflows/pixellab-quality.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  samples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Generate three free samples
+        env:
+          PIXELLAB_API_KEY: ${{ secrets.PIXELLAB_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.error,base64,pathlib,concurrent.futures
+          key=os.environ["PIXELLAB_API_KEY"]
+          def call(path,payload=None):
+              req=urllib.request.Request("https://api.pixellab.ai/v1/"+path,data=None if payload is None else json.dumps(payload).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=150) as r:
+                  return json.load(r)
+          b=call("balance")
+          print("Before:",b.get("usd"),b.get("subscription"),flush=True)
+          if b.get("usd")!=0 or (b.get("subscription") or {}).get("generations",0)<8:
+              raise SystemExit("Budget guard stopped test")
+          out=pathlib.Path("samples");out.mkdir()
+          specs=[
+              ("knight",128,128,True,"Premium hand-crafted dark fantasy pixel art ARPG enemy sprite, full body imposing undead knight in ornate battered blackened steel armor, tattered deep crimson cape, horned helmet with glowing amber eyes, massive chipped greatsword, powerful readable silhouette, three-quarter top-down 45-degree game camera facing southeast, deliberate pixel clusters, nuanced metallic highlights, dark desaturated palette with warm rim light, no text, isolated sprite, ample margins"),
+              ("dungeon",192,192,False,"Premium hand-pixelled dark fantasy isometric ARPG dungeon environment room mockup, orthographic 45-degree overhead game camera, ancient cracked basalt stone floor, modular stone walls, Gothic arch doorway, ruined pillars, glowing amber braziers, moss and scattered bones, atmospheric shadows, highly detailed coherent stone tile textures, clear open walkable floor, no characters, no text, no interface"),
+              ("fire",128,128,True,"High-end hand-pixelled dark fantasy action RPG visual effect sprite, a sweeping fiery crescent sword slash with white-hot core, orange and crimson flames, dramatic curved tapered silhouette, flying glowing embers, coherent pixel clusters, transparent background, isolated effect, no character, no text, no interface")
+          ]
+          def generate(spec):
+              name,w,h,transparent,desc=spec
+              try:
+                  r=call("generate-image-pixflux",{"description":desc,"image_size":{"width":w,"height":h},"no_background":transparent})
+                  img=r["image"]
+                  (out/(name+".png")).write_bytes(base64.b64decode(img["base64"].split(",",1)[-1]))
+                  print(name,"HTTP 200",r.get("usage"),flush=True)
+                  return name,img
+              except urllib.error.HTTPError as e:
+                  print(name,"HTTP",e.code,flush=True)
+              except Exception as e:
+                  print(name,type(e).__name__,flush=True)
+              return name,None
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+              results=dict(ex.map(generate,specs))
+          print("After static:",call("balance").get("subscription"),flush=True)
+          if not any(out.glob("*.png")):
+              raise SystemExit("No images returned")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pixellab-quality-samples
+          path: samples/
+          retention-days: 3
