@@ -1,0 +1,60 @@
+name: PixelLab free API smoke test
+on:
+  push:
+    paths:
+      - '.github/workflows/pixellab-free-test.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check balance and generate one free test sprite
+        env:
+          PIXELLAB_API_KEY: ${{ secrets.PIXELLAB_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error, base64, pathlib, sys
+          key = os.environ.get("PIXELLAB_API_KEY", "").strip()
+          if not key:
+              sys.exit("Missing PIXELLAB_API_KEY")
+          def call(path, payload=None):
+              request = urllib.request.Request(
+                  "https://api.pixellab.ai/v1/" + path,
+                  data=None if payload is None else json.dumps(payload).encode(),
+                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+                  method="GET" if payload is None else "POST")
+              try:
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      print(path, "HTTP", response.status, flush=True)
+                      return json.load(response)
+              except urllib.error.HTTPError as e:
+                  print(path, "HTTP", e.code, flush=True)
+                  sys.exit("API request failed; no retry.")
+          def show_balance(b):
+              s = b.get("subscription") or {}
+              print("USD credit:", b.get("usd"), "remaining generations:", s.get("generations"), "total:", s.get("total"), flush=True)
+          balance = call("balance")
+          show_balance(balance)
+          if balance.get("usd") != 0:
+              sys.exit("Stopped: paid-credit balance is nonzero or unknown.")
+          result = call("generate-image-pixflux", {
+              "description": "A single green slime monster, crisp retro pixel art RPG game sprite, centered, no text",
+              "image_size": {"width": 32, "height": 32},
+              "no_background": True
+          })
+          encoded = result["image"]["base64"]
+          data = base64.b64decode(encoded.split(",",1)[-1])
+          if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+              sys.exit("Response image is not PNG; no retry.")
+          pathlib.Path("pixel-test.png").write_bytes(data)
+          print("PNG received:", len(data), "bytes; usage:", result.get("usage"), flush=True)
+          show_balance(call("balance"))
+          PY
+      - name: Upload test sprite
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixellab-free-test
+          path: pixel-test.png
+          retention-days: 3
