@@ -1,0 +1,115 @@
+name: PixelLab animated VFX free quota test
+on:
+  push:
+    paths:
+      - '.github/workflows/pixellab-vfx-test.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pixellab-vfx-free-test
+  cancel-in-progress: false
+jobs:
+  effects:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Render standalone ARPG effects with free quota only
+        env:
+          PIXELLAB_API_KEY: ${{ secrets.PIXELLAB_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,urllib.parse,pathlib,time
+          key=os.environ["PIXELLAB_API_KEY"]
+          if not key: raise SystemExit("Missing API secret")
+          out=pathlib.Path("samples")
+          out.mkdir()
+          report={}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,indent=2))
+          def call(path,data=None,version="v2"):
+              req=urllib.request.Request("https://api.pixellab.ai/"+version+"/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r: return json.load(r)
+              except urllib.error.HTTPError as e:
+                  report["http_error"]=e.code
+                  print(path.split("/")[0],"HTTP",e.code,flush=True)
+                  try:
+                      d=json.loads(e.read()).get("detail")
+                      if isinstance(d,list):
+                          report["validation"]=[{"loc":x.get("loc"),"type":x.get("type"),"msg":str(x.get("msg",""))[:180]} for x in d if isinstance(x,dict)]
+                      elif isinstance(d,str): report["validation"]=d[:250].replace(key,"***")
+                      print("Detail",report.get("validation"))
+                  except Exception: pass
+                  save()
+                  raise SystemExit("API request rejected")
+          def balance(label,minimum=0):
+              b=call("balance",version="v1")
+              n=(b.get("subscription") or {}).get("generations",0)
+              usd=b.get("usd")
+              report[label]={"generations":n,"usd":usd}
+              print(label,report[label],flush=True)
+              save()
+              if usd!=0 or n<minimum: raise SystemExit("Free quota guard stopped")
+              return n
+          def urls(value,path="file"):
+              if isinstance(value,str) and value.startswith("https://"):
+                  yield path,value
+              elif isinstance(value,dict):
+                  for k,v in value.items(): yield from urls(v,str(k))
+              elif isinstance(value,list):
+                  for i,v in enumerate(value): yield from urls(v,path+"_"+str(i))
+          def run_effect(label,description):
+              # Lite without attached sprite and <700 characters quotes 1 generation;
+              # the documented maximum charge is 2x the quote.
+              balance(label+"_before",2)
+              r=call("vfx",{"artist":"lite","name":label,"description":description,"game_pack":True})
+              report[label]={"quoted_generations":r.get("quoted_generations"),"status":r.get("status")}
+              save()
+              print(label,"quoted",r.get("quoted_generations"),flush=True)
+              start=time.monotonic()
+              for _ in range(48):
+                  s=call("background-jobs/"+r["background_job_id"])
+                  if s["status"] in ("completed","failed","cancelled"): break
+                  time.sleep(8)
+              else: raise SystemExit("Effect timed out")
+              report[label].update({"status":s["status"],"elapsed_seconds":round(time.monotonic()-start),"usage":s.get("usage")})
+              print(label,report[label],flush=True)
+              save()
+              if s["status"]!="completed": raise SystemExit("Effect generation failed")
+              result=s.get("last_response") or {}
+              meta={k:result.get(k) for k in ["name","canvas","frames","fps","loop","anchor","parts","message"] if k in result}
+              folder=out/label
+              folder.mkdir()
+              (folder/"metadata.json").write_text(json.dumps(meta,indent=2))
+              count=0
+              for tag,url in urls(result.get("files") or {}):
+                  name=pathlib.PurePosixPath(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name
+                  if pathlib.Path(name).suffix.lower() not in (".gif",".png",".zip",".json",".apng",".webp"):
+                      ext=pathlib.Path(tag).suffix.lower()
+                      if ext not in (".gif",".png",".zip",".json",".apng",".webp"): ext={"gif":".gif","spritesheet":".png","json":".json","game_pack":".zip","png":".png"}.get(tag,"")
+                      name=tag.replace("/","_")+ext
+                  if pathlib.Path(name).suffix.lower() not in (".gif",".png",".zip",".json",".apng",".webp"): continue
+                  with urllib.request.urlopen(url,timeout=60) as f: data=f.read(20_000_001)
+                  if len(data)>20_000_000: raise SystemExit("Effect file too large")
+                  (folder/name).write_bytes(data)
+                  count+=1
+              report[label]["files"]=[p.name for p in folder.iterdir()]
+              report[label]["canvas"]=meta.get("canvas")
+              report[label]["frames"]=meta.get("frames")
+              report[label]["fps"]=meta.get("fps")
+              save()
+              print(label,"downloaded",count,"files; canvas",meta.get("canvas"),"frames",meta.get("frames"),flush=True)
+              if count==0: raise SystemExit("No effect files downloaded")
+              return balance(label+"_after")
+          initial=balance("before",2)
+          remaining=run_effect("ember-cleave","Standalone game-ready pixel-art fire sword cleave, no character, dark fantasy ARPG top-down three-quarter view. A thick curved bright white-hot golden blade trail sweeps from left to right with red-orange flame, sparks and small embers; rapid anticipatory flicker, bold impact arc, then curling flame and embers dissipate fully. Transparent canvas around 128x128, ground-centered pivot, 12-16 frames at 20 fps, one-shot, crisp pixel clusters, no text, no opaque background, no screen-filling glow.")
+          # A distinct spell sample, only if the first job leaves at least 3 free generations.
+          if remaining>=3:
+              run_effect("storm-impact","Standalone dark fantasy ARPG pixel-art lightning strike spell, no character. A branching icy blue-white bolt descends onto a ground-centered target, sharp electric flash, jagged ground shockwave expands, thin blue sparks scatter and fade completely. Transparent canvas around 128x128, 12-16 frames at 20 fps, one-shot; crisp pixel clusters, readable impact silhouette, no text or backdrop.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pixellab-vfx-test
+          path: samples/
+          retention-days: 3
