@@ -1,0 +1,98 @@
+name: PixelLab eight-direction and walk sample
+on:
+  push:
+    paths:
+      - '.github/workflows/pixellab-character-walk-test.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pixel-character-walk-test
+  cancel-in-progress: false
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Create 128px directional character and one walk cycle
+        env:
+          PIXELLAB_API_KEY: ${{ secrets.PIXELLAB_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,pathlib,time,zipfile,io
+          key=os.environ["PIXELLAB_API_KEY"]
+          if not key: raise SystemExit("Missing API secret")
+          out=pathlib.Path("samples")
+          out.mkdir()
+          report={}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,indent=2))
+          def call(path,data=None,version="v2",binary=False):
+              req=urllib.request.Request("https://api.pixellab.ai/"+version+"/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r:
+                      raw=r.read()
+                      return raw if binary else json.loads(raw)
+              except urllib.error.HTTPError as e:
+                  print(path.split("/")[0],"HTTP",e.code,flush=True)
+                  # Never print server responses or headers containing credentials.
+                  report["http_error"]=e.code
+                  save()
+                  raise SystemExit("API request rejected")
+          def balance(label,minimum=0):
+              b=call("balance",version="v1")
+              s=b.get("subscription") or {}
+              n=s.get("generations",0)
+              usd=b.get("usd")
+              report[label]={"generations":n,"usd":usd}
+              print(label,report[label],flush=True)
+              save()
+              if usd!=0 or n<minimum:
+                  raise SystemExit("Free-generation budget guard stopped test")
+              return n
+          def poll(job,label,timeout=300):
+              start=time.monotonic()
+              while time.monotonic()-start<timeout:
+                  r=call("background-jobs/"+job)
+                  st=r.get("status")
+                  if st in ("completed","failed","cancelled"):
+                      report[label]={"status":st,"elapsed_seconds":round(time.monotonic()-start),"usage":r.get("usage")}
+                      save()
+                      print(label,report[label],flush=True)
+                      if st!="completed": raise SystemExit(label+" failed")
+                      return r
+                  time.sleep(8)
+              raise SystemExit(label+" timed out")
+          def export(cid,file):
+              data=call("characters/"+cid+"/zip",binary=True)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  names=[i.filename for i in z.infolist() if i.filename.lower().endswith(".png")]
+                  print(file,"PNG count",len(names),flush=True)
+                  report[file+"_png_count"]=len(names)
+                  report[file+"_png_names"]=names
+                  save()
+              (out/file).write_bytes(data)
+          # Documented v3 cost: 1 + ceil(128*128*8/65536) = 3.
+          initial=balance("before",8)
+          r=call("create-character-v3",{"name":"ARPG quality trial — Crimson Knight","description":"A high-quality original dark fantasy pixel art ARPG knight enemy, full body, worn dark steel plate armour with gold rivets and engraved pauldrons, red cloth cape and tabard, small amber eye slit, one-handed steel sword held low, realistic adult humanoid proportions, readable silhouette, deliberate pixel clusters, restrained painterly shading, detailed but clear at native resolution. Entire body inside frame, no ground, no scene, transparent background.","image_size":{"width":128,"height":128},"view":"high top-down","template_id":"mannequin","no_background":True,"detail":"high detail","seed":67329})
+          cid=r["character_id"]
+          report["character_submitted"]={"status":r.get("status"),"usage":r.get("usage")}
+          save()
+          poll(r["background_job_id"],"character")
+          export(cid,"rotations.zip")
+          remaining=balance("after_character",5)
+          # Request exactly one direction and eight frames. Never fall back to all directions.
+          r=call("characters/animations",{"character_id":cid,"animation_name":"Walk south trial","mode":"v3","template_action":"walking","directions":["south"],"keep_first_frame":False})
+          report["walking_submitted"]={"status":r.get("status"),"usage":r.get("usage"),"directions":r.get("directions")}
+          save()
+          ids=r.get("background_job_ids") or []
+          if len(ids)!=1: raise SystemExit("Unexpected animation job count")
+          poll(ids[0],"walking",420)
+          export(cid,"character-with-walk.zip")
+          balance("after_animation")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pixellab-character-walk-test
+          path: samples/
+          retention-days: 3
