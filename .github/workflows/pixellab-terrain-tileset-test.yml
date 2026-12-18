@@ -1,0 +1,95 @@
+name: PixelLab terrain tileset free test
+on:
+  push:
+    paths:
+      - '.github/workflows/pixellab-terrain-tileset-test.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pixellab-terrain-test
+  cancel-in-progress: false
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Generate at most one standard 32px lava and basalt tileset
+        env:
+          PIXELLAB_API_KEY: ${{ secrets.PIXELLAB_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,pathlib,time,base64
+          key=os.environ["PIXELLAB_API_KEY"]
+          if not key: raise SystemExit("Missing API secret")
+          out=pathlib.Path("samples")
+          out.mkdir()
+          report={}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,indent=2))
+          def call(path,data=None,version="v2"):
+              req=urllib.request.Request("https://api.pixellab.ai/"+version+"/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r: return json.load(r)
+              except urllib.error.HTTPError as e:
+                  report["http_error"]=e.code
+                  print(path.split("/")[0],"HTTP",e.code,flush=True)
+                  try:
+                      d=json.loads(e.read()).get("detail")
+                      if isinstance(d,list):
+                          report["validation"]=[{"loc":x.get("loc"),"type":x.get("type"),"msg":str(x.get("msg",""))[:180]} for x in d if isinstance(x,dict)]
+                      elif isinstance(d,str):
+                          report["validation"]=d[:250].replace(key,"***")
+                      print("Detail",report.get("validation"))
+                  except Exception: pass
+                  save()
+                  raise SystemExit("Request rejected")
+          def balance(label,minimum=0):
+              b=call("balance",version="v1")
+              s=b.get("subscription") or {}
+              n=s.get("generations",0)
+              usd=b.get("usd")
+              report[label]={"generations":n,"usd":usd}
+              print(label,report[label],flush=True)
+              save()
+              if usd!=0 or n<minimum: raise SystemExit("Free quota guard stopped")
+          balance("before",3)
+          payload={"lower_description":"Glowing deep orange red molten lava in a dark fantasy volcanic dungeon, slow rippling molten rock, warm restrained emissive colors, small scale pixel art texture","upper_description":"Dark grey weathered basalt stone brick floor, cracked rectangular pavers, subtle cool grey highlights, clean walkable ground, hand-pixelled dark fantasy RPG texture","transition_description":"Thin ragged charcoal volcanic rock rim with orange reflected glow, clearly defined edge between lava and stone","tile_size":{"width":32,"height":32},"transition_size":0.25,"view":"high top-down"}
+          r=call("create-tileset",payload)
+          report["submitted"]={"status":r.get("status"),"usage":r.get("usage")}
+          save()
+          if r.get("background_job_id"):
+              job=r["background_job_id"]
+              start=time.monotonic()
+              for i in range(40):
+                  s=call("background-jobs/"+job)
+                  if s["status"] in ("completed","failed","cancelled"):
+                      report["job"]={"status":s["status"],"elapsed_seconds":round(time.monotonic()-start),"usage":s.get("usage")}
+                      print("Job",report["job"],flush=True)
+                      save()
+                      break
+                  time.sleep(8)
+              else: raise SystemExit("Timed out")
+              if s["status"]!="completed":
+                  balance("after_failure")
+                  raise SystemExit("Generation failed")
+              r=call("tilesets/"+r["tileset_id"])
+          balance("after")
+          tiles=r["tileset"]["tiles"]
+          report["tile_count"]=len(tiles)
+          report["tile_size"]=r["tileset"].get("tile_size")
+          save()
+          (out/"raw-response.json").write_text(json.dumps(r))
+          for i,t in enumerate(tiles):
+              img=t.get("image") or t.get("image_data")
+              if isinstance(img,dict): img=img.get("base64")
+              if img:
+                  (out/("tile_%02d.png"%i)).write_bytes(base64.b64decode(img.split(",",1)[-1]))
+          print("Tiles",len(tiles),"PNG files",len(list(out.glob("*.png"))),flush=True)
+          if not list(out.glob("*.png")): raise SystemExit("No tile PNG found")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pixellab-terrain-tileset-test
+          path: samples/
+          retention-days: 3
