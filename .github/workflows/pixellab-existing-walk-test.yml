@@ -1,0 +1,104 @@
+name: PixelLab walk animation retry on existing character
+on:
+  push:
+    paths:
+      - '.github/workflows/pixellab-existing-walk-test.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pixel-existing-walk-test
+  cancel-in-progress: false
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Animate existing 128px character, no regeneration
+        env:
+          PIXELLAB_API_KEY: ${{ secrets.PIXELLAB_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request,urllib.error,pathlib,time,zipfile,io
+          key=os.environ["PIXELLAB_API_KEY"]
+          if not key: raise SystemExit("Missing API secret")
+          out=pathlib.Path("samples")
+          out.mkdir()
+          report={}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,indent=2))
+          def call(path,data=None,version="v2",binary=False):
+              req=urllib.request.Request("https://api.pixellab.ai/"+version+"/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r:
+                      raw=r.read()
+                      return raw if binary else json.loads(raw)
+              except urllib.error.HTTPError as e:
+                  print(path.split("/")[0],"HTTP",e.code,flush=True)
+                  # Extract only validation field locations and messages, never raw inputs.
+                  try:
+                      detail=json.loads(e.read()).get("detail")
+                      if isinstance(detail,list):
+                          report["validation"]=[{"loc":d.get("loc"),"type":d.get("type"),"msg":str(d.get("msg",""))[:160]} for d in detail if isinstance(d,dict)]
+                          print("validation",report["validation"])
+                      elif isinstance(detail,str):
+                          print("validation message",detail[:180].replace(key,"***"))
+                  except Exception:
+                      pass
+                  report["http_error"]=e.code
+                  save()
+                  raise SystemExit("API request rejected")
+          def balance(label,minimum=0):
+              b=call("balance",version="v1")
+              s=b.get("subscription") or {}
+              n=s.get("generations",0)
+              usd=b.get("usd")
+              report[label]={"generations":n,"usd":usd}
+              print(label,report[label],flush=True)
+              save()
+              if usd!=0 or n<minimum:
+                  raise SystemExit("Free-generation budget guard stopped test")
+              return n
+          def poll(job,label,timeout=300):
+              start=time.monotonic()
+              while time.monotonic()-start<timeout:
+                  r=call("background-jobs/"+job)
+                  st=r.get("status")
+                  if st in ("completed","failed","cancelled"):
+                      report[label]={"status":st,"elapsed_seconds":round(time.monotonic()-start),"usage":r.get("usage")}
+                      save()
+                      print(label,report[label],flush=True)
+                      if st!="completed": raise SystemExit(label+" failed")
+                      return r
+                  time.sleep(8)
+              raise SystemExit(label+" timed out")
+          def export(cid,file):
+              data=call("characters/"+cid+"/zip",binary=True)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  names=[i.filename for i in z.infolist() if i.filename.lower().endswith(".png")]
+                  print(file,"PNG count",len(names),flush=True)
+                  report[file+"_png_count"]=len(names)
+                  report[file+"_png_names"]=names
+                  save()
+              (out/file).write_bytes(data)
+          balance("before",5)
+          r=call("characters?limit=50")
+          matches=[c for c in r.get("characters",[]) if c.get("name")=="ARPG quality trial — Crimson Knight"]
+          if len(matches)!=1: raise SystemExit("Cannot uniquely identify existing character")
+          cid=matches[0]["id"]
+          export(cid,"rotations.zip")
+          # Request exactly one direction and eight frames. Never fall back to all directions.
+          r=call("animate-character",{"character_id":cid,"mode":"v3","action_description":"Walking forward in place, natural alternating footsteps and subtle arm swing, cape sways gently, preserve exact armor and sword throughout, consistent size and position, seamless loop","frame_count":8,"directions":["south"]})
+          report["walking_submitted"]={"status":r.get("status"),"usage":r.get("usage"),"directions":r.get("directions")}
+          save()
+          ids=r.get("background_job_ids") or []
+          if len(ids)!=1: raise SystemExit("Unexpected animation job count")
+          poll(ids[0],"walking",420)
+          export(cid,"character-with-walk.zip")
+          balance("after_animation")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pixellab-existing-walk-test
+          path: samples/
+          retention-days: 3
